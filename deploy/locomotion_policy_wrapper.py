@@ -1,24 +1,21 @@
 # Description: Wrapper of the locomotion policy
+#
+# The policy is trained with the manager-based env (tasks/locomanipulation_manager): the settings are read from the
+# env.yaml of the training run (config.training_env).
 
 # Authors:
 # Giulio Turrisi
 
-import time
 import copy
 import numpy as np
 np.set_printoptions(precision=3, suppress=True)
 
-from tqdm import tqdm
 import mujoco
 import onnxruntime as ort
 
 import config
 
-import sys
-import os 
-dir_path = os.path.dirname(os.path.realpath(__file__))
-sys.path.append(dir_path+"/../")
-sys.path.append(dir_path+"/../source/locomanipulation_teleop_isaaclab/locomanipulation_teleop_isaaclab/tasks/")
+import os
 
 
 def load_supervised_network(checkpoint_path):
@@ -37,6 +34,7 @@ def load_supervised_network(checkpoint_path):
     print(f"Network loaded from {onnx_path}")
     return lambda obs: session.run(None, {input_name: np.asarray(obs, dtype=np.float32).reshape(1, -1)})[0].squeeze()
 
+
 class LocomotionPolicyWrapper:
     def __init__(self, mjModel):
 
@@ -48,15 +46,21 @@ class LocomotionPolicyWrapper:
 
         self.RL_FREQ = 1./(config.training_env["sim"]["dt"]*config.training_env["decimation"])  # Hz, frequency of the RL controller
 
+        # Observation terms of the policy (observations.policy of the env cfg)
+        policy_obs_cfg = config.training_env["observations"]["policy"]
 
         # Max change of the velocity command per second (m/s^2 and rad/s^2), so a step from keyboard or joystick becomes a ramp
         self.max_cmd_acc = 1.0
         self.filtered_cmd = np.zeros(3)  # vx, vy in the heading frame and yaw rate
 
         # RL controller initialization -------------------------------------------------------------
-        self.action_scale = config.training_env["action_scale"]
+        actions_cfg = config.training_env["actions"]["joint_pos"]
+        self.action_scale = actions_cfg["scale"]
         self.past_rl_actions = np.zeros(12) # only legs
-        
+        # The policy joint order is hips, thighs, calves (each FL, FR, RL, RR): see the reordering at the end of
+        # compute_control
+        policy_joint_names = [f"{leg}_{joint}_joint" for joint in ("hip", "thigh", "calf") for leg in ("FL", "FR", "RL", "RR")]
+        assert list(actions_cfg["joint_names"]) == policy_joint_names, "Unexpected joint order of the policy"
 
         keyframe_id = mujoco.mj_name2id(mjModel, mujoco.mjtObj.mjOBJ_KEY, "home")
         standUp_qpos = mjModel.key_qpos[keyframe_id]
@@ -66,46 +70,81 @@ class LocomotionPolicyWrapper:
 
 
         # Observation space initialization -------------------------------------------------------
-        self.use_clock_signal = config.training_env["use_clock_signal"]
+        self.use_clock_signal = policy_obs_cfg.get("clock") is not None
 
-
-        # Step frequency ramps linearly with the commanded xy linear velocity norm, from desired_step_freq
-        # (at/below step_freq_vel_norm_low) up to desired_step_freq_max (at/above step_freq_vel_norm_high)
-        self.desired_step_freq = config.training_env["desired_step_freq"]
-        self.desired_step_freq_max = config.training_env["desired_step_freq_max"]
-        self.step_freq_vel_norm_low = config.training_env["step_freq_vel_norm_low"]
-        self.step_freq_vel_norm_high = config.training_env["step_freq_vel_norm_high"]
+        # Step frequency ramps linearly with the commanded xy linear velocity norm, from step_freq
+        # (at/below step_freq_vel_norm_low) up to step_freq_max (at/above step_freq_vel_norm_high)
+        gait_cfg = config.training_env["commands"]["gait"]
+        self.desired_step_freq = gait_cfg["step_freq"]
+        self.desired_step_freq_max = gait_cfg["step_freq_max"]
+        self.step_freq_vel_norm_low = gait_cfg["step_freq_vel_norm_low"]
+        self.step_freq_vel_norm_high = gait_cfg["step_freq_vel_norm_high"]
         self.step_freq = self.desired_step_freq
-        self.duty_factor = config.training_env["desired_duty_factor"]
-        self.phase_offset = np.array(config.training_env["desired_phase_offset"])
+        self.duty_factor = gait_cfg["duty_factor"]
+        self.phase_offset = np.array(gait_cfg["phase_offset"]) % 1.0
         self.phase_signal = self.phase_offset.copy()
 
 
-        self.desired_clip_actions = config.training_env["desired_clip_actions"]
+        self.desired_clip_actions = actions_cfg["raw_action_clip"]
 
 
-        self.use_filter_actions = config.training_env["use_filter_actions"]
-        self.action_filter_alpha = config.training_env["action_filter_alpha"]
+        self.use_filter_actions = actions_cfg["filter_alpha"] is not None
+        self.action_filter_alpha = actions_cfg["filter_alpha"]
         self.filtered_rl_actions = np.zeros(12) # only legs
 
 
-        self.use_observation_history = config.training_env["use_observation_history"]
-        if(self.use_observation_history):
-            single_observation_space = config.training_env["single_observation_space"]
-            self.history_length = config.training_env["history_length"]
-            self._observation_history = np.zeros((self.history_length, single_observation_space), dtype=np.float32)
+        # Base pose command: pitch, height offset and, if trained with it, roll
+        self.pose_command_size = 2 if config.training_env["commands"]["base_pose"].get("roll_range") is None else 3
 
+        # Single observation (one step), in the order of the terms of the policy: name and size of each term
+        self.observation_terms = [
+            ("base_lin_vel", 3),
+            ("base_ang_vel", 3),
+            ("projected_gravity", 3),
+            ("velocity_commands", 3),
+            ("base_pose_commands", self.pose_command_size),
+            ("joint_pos", 12),
+            ("joint_vel", 12),
+            ("actions", 12),
+        ]
+        if(self.use_clock_signal):
+            self.observation_terms.append(("clock", 8))  # sin and cos of the phase of each leg
+        self.observation_terms.append(("arm_joint_pos", 6))
+        # Check that the policy has these terms, in this order, then optionally height_map and rma
+        policy_terms = [name for name, term in policy_obs_cfg.items() if isinstance(term, dict) and "func" in term]
+        required_terms = [name for name, _ in self.observation_terms]
+        optional_terms = [name for name in ("height_map", "rma") if name in policy_terms]
+        assert policy_terms == required_terms + optional_terms, f"Policy terms {policy_terms} not supported by the deploy"
+
+        # Each term has its own history (same length for all the terms)
+        self.history_length = int(policy_obs_cfg["joint_pos"].get("history_length", 0))
+        self.use_observation_history = self.history_length > 0
+        assert all(int(policy_obs_cfg[name].get("history_length", 0)) == self.history_length for name in required_terms)
+        self._observation_history = None  # filled with the first observation, as in training
+
+
+        # Base state: IMU (angular velocity and projected gravity from the imu and pva sensors) or ground truth
+        self.use_imu = config.use_imu
 
         # vision policies are the ones trained with the perceptive height scanner
-        self.use_vision = config.training_env.get("perceptive_height_scanner") is not None
+        self.use_vision = config.use_vision
+        if(self.use_vision):
+            self.height_map_offset = policy_obs_cfg["height_map"]["params"].get("offset", 0.5)
+
+        # RMA
+        self.use_rma = policy_obs_cfg.get("rma") is not None
+        if(self.use_rma):
+            self._rma_network = load_supervised_network(config.rma_network)
+            self.rma_history_length = int(policy_obs_cfg["rma"]["params"].get("history_length", 5))
+            self._observation_history_rma = None
 
         # Learned State Estimator
-        self.base_state_source = config.training_env["base_state_source"]
-        if(self.base_state_source == "concurrent_se"):
+        base_lin_vel_cfg = policy_obs_cfg["base_lin_vel"]
+        self.use_concurrent_se = str(base_lin_vel_cfg["func"]).endswith(":concurrent_state_estimation")
+        if(self.use_concurrent_se):
             self._concurrent_state_est_network = load_supervised_network(config.concurrent_state_est_network)
-            single_concurrent_state_est_observation_space = int(config.training_env["single_concurrent_state_est_observation_space"])
-            concurrent_state_est_history_length = int(config.training_env["concurrent_state_est_history_length"])
-            self._observation_history_concurrent_state_est = np.zeros((concurrent_state_est_history_length, single_concurrent_state_est_observation_space), dtype=np.float32)
+            self.concurrent_state_est_history_length = int(base_lin_vel_cfg["params"].get("history_length", 5))
+            self._observation_history_concurrent_state_est = None
 
 
         # Desired joint vector
@@ -144,18 +183,14 @@ class LocomotionPolicyWrapper:
 
 
         # Update Observation ----------------------        
-        if(self.base_state_source != "ground_truth"):
+        if(self.use_imu):
             base_projected_gravity = self._get_projected_gravity(imu_orientation)
-            # The IMU linear acceleration is not used: zeroed with "imu" as in training, replaced by the concurrent SE
-            # prediction with "concurrent_se"
-            base_linear = np.zeros(3)
             base_ang_vel = imu_angular_velocity
         else:
             base_projected_gravity = self._get_projected_gravity(base_quat_wxyz)
-            base_linear = base_lin_vel
             base_ang_vel = base_ang_vel
 
-        
+
         # Get the reference base velocity in the world frame
         ref_base_lin_vel_h = heading_orientation_SO3.T@ref_base_lin_vel
 
@@ -194,53 +229,15 @@ class LocomotionPolicyWrapper:
             self.phase_signal = self.phase_signal % 1.0
             # While standing the phase is held at the phase offset, as in training
             commands = np.array([ref_base_lin_vel_h[0], ref_base_lin_vel_h[1], ref_base_ang_vel[2]], dtype=np.float32)
-            if(np.linalg.norm(commands) < 0.01):
+            if(np.linalg.norm(commands) <= 0.01):
                 self.phase_signal = self.phase_offset.copy()
             # sin and cos of the phase of each leg, as in training: [sin FL..RR, cos FL..RR]
             clock_data = np.concatenate((np.sin(2.0 * np.pi * self.phase_signal), np.cos(2.0 * np.pi * self.phase_signal))).astype(np.float32)
 
 
-        if(self.base_state_source == "concurrent_se"):
-            # as in training, the concurrent SE does not use the IMU linear acceleration
-            obs_concurrent_state_est = np.concatenate([
-                base_ang_vel, 
-                base_projected_gravity,
-                ref_base_lin_vel_h[0:2],
-                [ref_base_ang_vel[2]],
-                ref_pose_command,
-                [joints_pos_delta_FL[0]], [joints_pos_delta_FR[0]], [joints_pos_delta_RL[0]], [joints_pos_delta_RR[0]],
-                [joints_pos_delta_FL[1]], [joints_pos_delta_FR[1]], [joints_pos_delta_RL[1]], [joints_pos_delta_RR[1]],
-                [joints_pos_delta_FL[2]], [joints_pos_delta_FR[2]], [joints_pos_delta_RL[2]], [joints_pos_delta_RR[2]],
-                [joints_vel_FL[0]], 
-                [joints_vel_FR[0]], 
-                [joints_vel_RL[0]], 
-                [joints_vel_RR[0]],
-
-                [joints_vel_FL[1]],
-                [joints_vel_FR[1]], 
-                [joints_vel_RL[1]], 
-                [joints_vel_RR[1]],
-                
-                [joints_vel_FL[2]], 
-                [joints_vel_FR[2]], 
-                [joints_vel_RL[2]], 
-                [joints_vel_RR[2]],
-                self.past_rl_actions.copy(),
-                joints_pos_arm_delta
-            ])
-            #the bottom element is the newest observation!!
-            past_concurrent_state_est = self._observation_history_concurrent_state_est[1:,:]
-            self._observation_history_concurrent_state_est = np.vstack((past_concurrent_state_est, copy.deepcopy(obs_concurrent_state_est)))
-            obs_concurrent_state_est = self._observation_history_concurrent_state_est.flatten()
-            
-            # QUERY THE NETOWRK
-            base_linear = self._concurrent_state_est_network(obs_concurrent_state_est)
-            #base_linear = base_lin_vel
-        
-        
-        obs = np.concatenate([
-            base_linear, # zeros with base_state_source "imu", linear vel from the concurrent SE or the ground truth otherwise
-            base_ang_vel, # imu angular vel if base_state_source is not "ground_truth"
+        # Proprioception without the base linear velocity and the clock
+        obs_proprioception = np.concatenate([
+            base_ang_vel, # imu angular velocity if use_imu, else the ground truth
             base_projected_gravity,
             ref_base_lin_vel_h[0:2],
             [ref_base_ang_vel[2]],
@@ -248,33 +245,66 @@ class LocomotionPolicyWrapper:
             [joints_pos_delta_FL[0]], [joints_pos_delta_FR[0]], [joints_pos_delta_RL[0]], [joints_pos_delta_RR[0]],
             [joints_pos_delta_FL[1]], [joints_pos_delta_FR[1]], [joints_pos_delta_RL[1]], [joints_pos_delta_RR[1]],
             [joints_pos_delta_FL[2]], [joints_pos_delta_FR[2]], [joints_pos_delta_RL[2]], [joints_pos_delta_RR[2]],
-            [joints_vel_FL[0]], 
-            [joints_vel_FR[0]], 
-            [joints_vel_RL[0]], 
-            [joints_vel_RR[0]],
 
-            [joints_vel_FL[1]], 
-            [joints_vel_FR[1]], 
-            [joints_vel_RL[1]], 
-            [joints_vel_RR[1]],
-            
-            [joints_vel_FL[2]], 
-            [joints_vel_FR[2]], 
-            [joints_vel_RL[2]], 
-            [joints_vel_RR[2]],
+            [joints_vel_FL[0]], [joints_vel_FR[0]], [joints_vel_RL[0]], [joints_vel_RR[0]],
+            [joints_vel_FL[1]], [joints_vel_FR[1]], [joints_vel_RL[1]], [joints_vel_RR[1]],
+            [joints_vel_FL[2]], [joints_vel_FR[2]], [joints_vel_RL[2]], [joints_vel_RR[2]],
+
             self.past_rl_actions.copy(),
+        ])
+        # Input of the concurrent state estimator and of RMA
+        obs_estimators = np.concatenate((obs_proprioception, joints_pos_arm_delta))
+
+
+        # Learned State Estimator
+        if(self.use_concurrent_se):
+            # history zero at the start, as in training; the bottom element is the newest observation!!
+            if(self._observation_history_concurrent_state_est is None):
+                self._observation_history_concurrent_state_est = np.zeros(
+                    (self.concurrent_state_est_history_length, obs_estimators.shape[0]), dtype=np.float32)
+            past_concurrent_state_est = self._observation_history_concurrent_state_est[1:,:]
+            self._observation_history_concurrent_state_est = np.vstack((past_concurrent_state_est, copy.deepcopy(obs_estimators)))
+            obs_concurrent_state_est = self._observation_history_concurrent_state_est.flatten()
+
+            # QUERY THE NETWORK
+            base_linear = self._concurrent_state_est_network(obs_concurrent_state_est)
+        else:
+            base_linear = base_lin_vel
+
+
+        # RMA
+        if(self.use_rma):
+            # history zero at the start, as in training; the bottom element is the newest observation!!
+            if(self._observation_history_rma is None):
+                self._observation_history_rma = np.zeros((self.rma_history_length, obs_estimators.shape[0]), dtype=np.float32)
+            past_rma = self._observation_history_rma[1:,:]
+            self._observation_history_rma = np.vstack((past_rma, copy.deepcopy(obs_estimators)))
+            obs_rma = self._rma_network(self._observation_history_rma.flatten())
+
+
+        obs = np.concatenate([
+            base_linear, # linear vel from the concurrent SE or the ground truth
+            obs_proprioception,
             clock_data if self.use_clock_signal else np.array([]),
             joints_pos_arm_delta,
         ])
 
 
         if(self.use_observation_history):
-            #the bottom element is the newest observation!!
+            # filled with the first observation at the start, as in training; the bottom element is the newest observation!!
+            if(self._observation_history is None):
+                self._observation_history = np.tile(obs, (self.history_length, 1)).astype(np.float32)
             past = self._observation_history[1:,:]
             self._observation_history = np.vstack((past, copy.deepcopy(obs)))
-            obs = self._observation_history.flatten()
+            # Each term with its own history (oldest first), one term after the other, as the observation manager
+            obs_terms = []
+            start = 0
+            for _, size in self.observation_terms:
+                obs_terms.append(self._observation_history[:, start:start+size].flatten())
+                start += size
+            obs = np.concatenate(obs_terms, axis=0)
 
-        
+
         if(self.use_vision):
             # Flatten heightmap with bottom-right at [0], then points going upward
             heightmap_2d = heightmap_data[..., 2][:, :, 0]  # Remove the last dimension
@@ -285,11 +315,14 @@ class LocomotionPolicyWrapper:
             # Flatten column-wise so bottom-right is [0], then element above it is [1], etc.
             heightmap_data_isaac_convention = heightmap_flipped.flatten(order='F')
 
-            height_data = (base_pos[2] - heightmap_data_isaac_convention - 0.5)
+            height_data = (base_pos[2] - heightmap_data_isaac_convention - self.height_map_offset)
             height_data = height_data.clip(-1.0, 1.0)
             obs = np.concatenate((obs, height_data), axis=0)
-            
-        
+
+        if(self.use_rma):
+            obs = np.concatenate((obs, obs_rma), axis=0)
+
+
         # RL Prediction
         obs = obs.reshape(1, -1)
         obs = obs.astype(np.float32)
@@ -309,7 +342,7 @@ class LocomotionPolicyWrapper:
         # Use this print to understand the order of joints in the locomotion policy
         # first HIP, then THIGH, then CALF for each leg
         # but mujoco expect per leg order FL, FR, RL, RR for each joint
-        #print("order of policy joint:", config.training_env["desired_joints_order"])
+        #print("order of policy joint:", config.training_env["actions"]["joint_pos"]["joint_names"])
         rl_action = np.array([
             rl_action_temp[0], rl_action_temp[4], rl_action_temp[8],
             rl_action_temp[1], rl_action_temp[5], rl_action_temp[9],

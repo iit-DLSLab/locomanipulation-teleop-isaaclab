@@ -68,10 +68,10 @@ class PlayMujoco:
         self.ik_mink_solver = IKMink()
 
         if(self.locomotion_policy.use_vision):
-            resolution_heightmap = config.resolution_heightmap
-            num_rows_heightmap = round(config.size_x_heightmap/resolution_heightmap) + 1
-            num_cols_heightmap = round(config.size_y_heightmap/resolution_heightmap) + 1
-            self.heightmap = HeightMap(num_rows=num_rows_heightmap, num_cols=num_cols_heightmap, dist_x=resolution_heightmap, dist_y=resolution_heightmap, mj_model=mjModel, mj_data=mjData) 
+            resolution_heightmap = config.height_scanner["pattern_cfg"]["resolution"]
+            num_rows_heightmap = round(config.height_scanner["pattern_cfg"]["size"][0]/resolution_heightmap) + 1
+            num_cols_heightmap = round(config.height_scanner["pattern_cfg"]["size"][1]/resolution_heightmap) + 1
+            self.heightmap = HeightMap(num_rows=num_rows_heightmap, num_cols=num_cols_heightmap, dist_x=resolution_heightmap, dist_y=resolution_heightmap, mj_model=self.mjModel, mj_data=self.mjData)
 
         self.arm_joints_position = np.zeros(6)  # 6 arm joints 
         self.arm_joints_velocity = np.zeros(6)  # 6 arm joints
@@ -128,7 +128,7 @@ class PlayMujoco:
             joints_vel_arm = qvel[18:24]
             joints_vel_gripper = qvel[24]
 
-            if(config.training_env["base_state_source"] != "ground_truth"):
+            if(config.use_imu):
                 imu_linear_acceleration = self.mjData.sensordata[0:3]
                 imu_angular_velocity = self.mjData.sensordata[3:6]
                 imu_orientation = self.mjData.sensordata[9:13]
@@ -142,7 +142,8 @@ class PlayMujoco:
 
 
             if(self.locomotion_policy.use_vision):
-                self.heightmap.update_height_map(self.mjData.qpos[0:3], yaw=base_ori_euler_xyz[2])
+                offset_world_frame = config.height_scanner["offset"]["pos"] @ heading_orientation_SO3.T
+                self.heightmap.update_height_map(self.mjData.qpos[0:3] + offset_world_frame, yaw=base_ori_euler_xyz[2])
 
 
             # IK controller --------------------------------------------------------------
@@ -177,6 +178,9 @@ class PlayMujoco:
                             imu_orientation=imu_orientation,
                             heightmap_data=self.heightmap.data if self.locomotion_policy.use_vision else None)
 
+            # The policy runs at RL_FREQ, the PD loop below at every simulation step: keep the walking gains on all the
+            # steps, as in training and in run_controller_ros2.py
+            if self.console.isRLActivated:
                 self.Kp_legs = self.locomotion_policy.Kp_walking
                 self.Kd_legs = self.locomotion_policy.Kd_walking
 

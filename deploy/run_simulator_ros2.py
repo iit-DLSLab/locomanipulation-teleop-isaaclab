@@ -92,10 +92,10 @@ class MujocoSimulationNode(Node):
         self.HEIGHTMAP_FREQ = 15.0  # Hz
         self.step_num = 0
 
-        # vision policies are the ones trained with the perceptive height scanner
-        self.use_vision = config.training_env.get("perceptive_height_scanner") is not None
+        # vision policies observe the height map of the perceptive height scanner
+        self.use_vision = config.use_vision
         if(self.use_vision):
-            pattern_cfg = config.training_env["perceptive_height_scanner"]["pattern_cfg"]
+            pattern_cfg = config.height_scanner["pattern_cfg"]
             resolution_heightmap = pattern_cfg["resolution"]
             num_rows_heightmap = round(pattern_cfg["size"][0]/resolution_heightmap) + 1
             num_cols_heightmap = round(pattern_cfg["size"][1]/resolution_heightmap) + 1
@@ -184,7 +184,7 @@ class MujocoSimulationNode(Node):
         if self.use_vision and self.step_num % round((1.0/self.simulation_dt)/self.HEIGHTMAP_FREQ) == 0:
             base_ori_euler_xyz = mujoco_utils.base_ori_euler_xyz(self.mjData)
             heading_orientation_SO3 = mujoco_utils.heading_orientation_SO3(self.mjData)
-            offset_world_frame = config.training_env["perceptive_height_scanner"]["offset"]["pos"] @ heading_orientation_SO3.T
+            offset_world_frame = config.height_scanner["offset"]["pos"] @ heading_orientation_SO3.T
             self.heightmap.update_height_map(self.mjData.qpos[0:3] + offset_world_frame, yaw=base_ori_euler_xyz[2])
 
             # Markers are published in the base frame
