@@ -15,7 +15,7 @@ if(robot == "go2"):
     Kp_stand_up_and_down = 50.
     Kd_stand_up_and_down = 5.
 
-    locomotion_policy_folder_path = dir_path + "/../tested_policies/" + robot + "/blind"
+    locomotion_policy_folder_path = dir_path + "/../tested_policies/" + robot + "/flat"
 
 elif(robot == "a2"):
     Kp_walking = 50.

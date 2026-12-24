@@ -22,6 +22,7 @@ from heightmap import HeightMap
 # Trash Policy imports
 from locomotion_policy_wrapper import LocomotionPolicyWrapper
 from ik_mink import IKMink
+from mink import NoSolutionFound
 
 
 import config
@@ -36,7 +37,13 @@ class PlayMujoco:
 
 
         # Load the model and data.
-        self.mjModel = mujoco.MjModel.from_xml_path(config.robot_model_path)
+        # A draggable box (mocap body, no collisions) is added to the scene: it is the reference of the end-effector.
+        # Double click on it to select it, then Ctrl + right mouse drag to move it (with Shift: horizontal plane)
+        mjSpec = mujoco.MjSpec.from_file(config.robot_model_path)
+        ee_target = mjSpec.worldbody.add_body(name="ee_target", mocap=True)
+        ee_target.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.03, 0.03, 0.03], rgba=[0.9, 0.2, 0.2, 0.5],
+                           contype=0, conaffinity=0, group=2)
+        self.mjModel = mjSpec.compile()
         self.mjData = mujoco.MjData(self.mjModel)
         keyframe_id = mujoco.mj_name2id(self.mjModel, mujoco.mjtObj.mjOBJ_KEY, "home")
         self.mjData.qpos = self.mjModel.key_qpos[keyframe_id]
@@ -78,8 +85,9 @@ class PlayMujoco:
         self.legs_joints_position = np.zeros(12)  # 12 leg joints
         self.legs_joints_velocity = np.zeros(12)  # 12 leg joints
         
-        self.desired_joint_pos_leg = self.mjData.qpos[7:19] 
-        self.desired_joint_pos_arm = self.mjData.qpos[19:25] 
+        # Copies: a view of qpos would make the reference always equal to the measured position
+        self.desired_joint_pos_leg = self.mjData.qpos[7:19].copy()
+        self.desired_joint_pos_arm = self.mjData.qpos[19:25].copy()
         self.desired_joint_pos_gripper = 0.0
         self.desired_pose_command = np.zeros(2)
         self.Kp_legs = 0
@@ -94,6 +102,18 @@ class PlayMujoco:
         self.ref_base_lin_vel_H = np.array([0.0, 0.0, 0.0])  # Desired base linear velocity in the horizontal plane (x, y, z)
         self.ref_base_ang_yaw_dot = 0.0  # Desired base angular velocity around the vertical axis
 
+        # End-effector reference in the base frame, as in run_controller_ros2.py. Here the box replaces the joystick:
+        # the reference goes towards the box at the max speed of the joystick, starting from the current position
+        self.arm_joy_max_lin_speed = 0.15  # m/s
+        self.ee_target_body_id = self.mjModel.body("ee_target").id
+        self.ee_target_mocap_id = self.mjModel.body("ee_target").mocapid[0]
+        ik_model, ik_data = self.ik_mink_solver.model, self.ik_mink_solver.data
+        ik_data.qpos[2:8] = self.desired_joint_pos_arm
+        mujoco.mj_forward(ik_model, ik_data)
+        self.ref_ee_lin_pos = ik_data.site("attachment_site").xpos.copy()
+        self.last_ref_ee_lin_pos = self.ref_ee_lin_pos
+        self.ee_box_pos = self.ref_ee_lin_pos.copy()  # position of the box, in the same frame of the reference
+
         # Interactive Command Line
         from console import Console
         self.console = Console(controller_node=self)
@@ -103,6 +123,33 @@ class PlayMujoco:
 
         self.console.isDown = False  # Only in this play_mujoco script
         self.console.isRLActivated = True  # Only in this play_mujoco script
+        self.console.isArmActivated = True  # Only in this play_mujoco script
+
+
+    def update_ee_reference(self):
+        """Read the box if the user is dragging it, otherwise keep it attached to the robot, and move the reference."""
+        # Transform between the world and the frame of the IK, where the base has only the commanded pitch and height
+        pitch, height = self.desired_pose_command
+        R_ik = np.array([[np.cos(pitch), 0.0, np.sin(pitch)], [0.0, 1.0, 0.0], [-np.sin(pitch), 0.0, np.cos(pitch)]])
+        X_B = mujoco_utils.base_configuration(self.mjData)
+        R = X_B[0:3, 0:3] @ R_ik.T  # from the IK frame to the world
+        origin = X_B[0:3, 3] - X_B[0:3, 0:3] @ np.array([0.0, 0.0, height])
+
+        # The console (setEEPose, armDance) changed the reference: move the box there, the reference will follow it
+        if self.ref_ee_lin_pos is not self.last_ref_ee_lin_pos:
+            self.ee_box_pos = self.ref_ee_lin_pos.copy()
+            self.ref_ee_lin_pos = self.last_ref_ee_lin_pos
+
+        perturb = self.viewer.perturb
+        if perturb.active and perturb.select == self.ee_target_body_id:
+            self.ee_box_pos = R.T @ (self.mjData.mocap_pos[self.ee_target_mocap_id] - origin)
+        else:
+            self.mjData.mocap_pos[self.ee_target_mocap_id] = origin + R @ self.ee_box_pos
+
+        delta = self.ee_box_pos - self.ref_ee_lin_pos
+        max_delta = self.arm_joy_max_lin_speed * self.simulation_dt
+        self.ref_ee_lin_pos = self.ref_ee_lin_pos + delta * min(1.0, max_delta / max(np.linalg.norm(delta), 1e-9))
+        self.last_ref_ee_lin_pos = self.ref_ee_lin_pos
 
 
     def run(self):
@@ -146,20 +193,24 @@ class PlayMujoco:
                 self.heightmap.update_height_map(self.mjData.qpos[0:3] + offset_world_frame, yaw=base_ori_euler_xyz[2])
 
 
-            # IK controller --------------------------------------------------------------
-            """reference_base_pose, \
-                reference_joints_position, \
-                ik_succeded = self.ik_mink_solver.compute(target_pos, target_quat, initial_joints_position, 
-                                                        initial_base_pose, optimize_height=True, optimize_pitch=True)"""
+            # IK controller, at the same frequency of the policy as in run_controller_ros2.py -------------
+            self.update_ee_reference()
+            if step_num % round(1 / (self.locomotion_policy.RL_FREQ * self.simulation_dt)) == 0:
+                if self.console.isArmActivated:
+                    try:
+                        self.desired_pose_command, \
+                            self.desired_joint_pos_arm, \
+                            ik_succeded = self.ik_mink_solver.compute(self.ref_ee_lin_pos, np.array([1.0, 0.0, 0.0, 0.0]),
+                                                                    joints_pos_arm, self.desired_pose_command,
+                                                                    optimize_height=False, optimize_pitch=False)
+                    except NoSolutionFound:
+                        # e.g. base pose command outside the limits of the IK: keep the last arm reference
+                        pass
+                else:
+                    self.desired_joint_pos_arm = joints_pos_arm.copy()
 
             # RL controller --------------------------------------------------------------
-            if self.console.isRLActivated and step_num % round(1 / (self.locomotion_policy.RL_FREQ * self.simulation_dt)) == 0:            
-                
-                """reference_base_pose, \
-                    reference_joints_position, \
-                    ik_succeded = self.ik_mink_solver.compute(target_pos, target_quat, initial_joints_position, 
-                                                            initial_base_pose, optimize_height=True, optimize_pitch=True)"""
-
+            if self.console.isRLActivated and step_num % round(1 / (self.locomotion_policy.RL_FREQ * self.simulation_dt)) == 0:
                 self.desired_joint_pos_leg = self.locomotion_policy.compute_control(
                             base_pos=base_pos, 
                             base_ori_euler_xyz=base_ori_euler_xyz, 

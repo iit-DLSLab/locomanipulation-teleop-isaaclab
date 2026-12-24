@@ -1,0 +1,12 @@
+--- git commit ---
+414186e3ba45dd45d126300addd34a09edb106c8
+
+
+--- git status ---
+On branch feat/manager
+Your branch is up to date with 'origin/feat/manager'.
+
+nothing to commit, working tree clean 
+
+
+--- git diff ---
